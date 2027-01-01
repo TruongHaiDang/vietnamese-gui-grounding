@@ -1,0 +1,21 @@
+[model]
+resolution = 640
+text_model = "weights/goibert-s"
+text_length = 64
+vision_weights = "weights/mobilenet_v3_large.pth"
+spatial = true
+ocr = true
+context = true
+
+[ocr]
+detector = "weights/PP-OCRv5_mobile_det_infer"
+recognizer = "weights/latin_PP-OCRv5_mobile_rec_infer"
+confidence = 0.5
+
+[training]
+epochs = 10
+batch_size = 4
+learning_rate = 0.0001
+seed = 42
+freeze_vision = true
+freeze_text = true

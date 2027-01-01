@@ -1,0 +1,199 @@
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+import platform
+import random
+import time
+import tomllib
+
+import psutil
+from PIL import Image
+import torch
+from torch.utils.data import DataLoader
+
+from .data import GroundingDataset, Letterbox, collate, read_manifest
+from .model import Grounder, decode, loss
+from .ocr import OCR, cache_manifest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def configuration(path):
+    with Path(path).open("rb") as file:
+        config = tomllib.load(file)
+    for section, keys in (("model", ("vision_weights", "text_model")),
+                          ("ocr", ("detector", "recognizer"))):
+        for key in keys:
+            if key in config[section]:
+                config[section][key] = str(ROOT / config[section][key])
+    size = config["model"]["resolution"]
+    if size < 32 or size % 32:
+        raise ValueError("Resolution must be a positive multiple of 32")
+    return config
+
+
+def loader(path, config, shuffle=False):
+    model = config["model"]
+    dataset = GroundingDataset(path, model["resolution"], model["ocr"])
+    return DataLoader(dataset, batch_size=config["training"]["batch_size"],
+                      shuffle=shuffle, collate_fn=collate)
+
+
+@torch.inference_mode()
+def evaluate(model, batches):
+    model.eval()
+    groups = defaultdict(list)
+    for samples in batches:
+        for sample, (x, y) in zip(samples, decode(model(samples), samples)):
+            x1, y1, x2, y2 = sample["bbox"]
+            hit = x1 <= x <= x2 and y1 <= y <= y2
+            groups["overall"].append(hit)
+            categories = sample.get("categories") or ["unknown"]
+            for category in set(categories):
+                groups[f"category/{category}"].append(hit)
+            groups[f"platform/{sample.get('platform', 'unknown')}"].append(hit)
+            area = (x2 - x1) * (y2 - y1)
+            size = "small" if area < 32**2 else "medium" if area < 96**2 else "large"
+            groups[f"size/{size}"].append(hit)
+    return {group: {"point_accuracy": sum(values) / len(values), "count": len(values)}
+            for group, values in groups.items()}
+
+
+def train(args, config, device):
+    train_config = config["training"]
+    random.seed(train_config["seed"])
+    torch.manual_seed(train_config["seed"])
+    batches = loader(args.train, config, shuffle=True)
+    validation = loader(args.validation, config)
+    model = Grounder(config["model"], pretrained=not args.random_init).to(device)
+    frozen = [module for name, module in (("vision", model.vision), ("text", model.text))
+              if train_config[f"freeze_{name}"]]
+    if args.random_init and frozen:
+        raise ValueError("Random initialization requires both encoders to be unfrozen")
+    for module in frozen:
+        module.requires_grad_(False)
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
+                                  lr=train_config["learning_rate"])
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        raise FileExistsError(output)
+    best = -1
+    for epoch in range(1, train_config["epochs"] + 1):
+        model.train()
+        for module in frozen:
+            module.eval()
+        total = 0.
+        for samples in batches:
+            optimizer.zero_grad(set_to_none=True)
+            objective = loss(model(samples), samples)
+            objective.backward()
+            optimizer.step()
+            total += objective.detach().item() * len(samples)
+        report = evaluate(model, validation)
+        accuracy = report["overall"]["point_accuracy"]
+        print(json.dumps({"epoch": epoch, "loss": total / len(batches.dataset),
+                          "validation": report}), flush=True)
+        if accuracy > best:
+            temp = output.with_suffix(output.suffix + ".tmp")
+            torch.save({"state": model.state_dict(), "model": config["model"],
+                        "epoch": epoch, "validation": report}, temp)
+            temp.replace(output)
+            best = accuracy
+
+
+def load_model(args, config, device):
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    recorded = checkpoint["model"]
+    current = config["model"]
+    if any(recorded[key] != current[key] for key in ("resolution", "text_length", "spatial", "ocr", "context")):
+        raise ValueError("Configuration does not match the checkpoint architecture")
+    model = Grounder(current).to(device)
+    model.load_state_dict(checkpoint["state"])
+    return model.eval()
+
+
+def synchronize(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+@torch.inference_mode()
+def predict(args, config, model, device):
+    ocr = OCR(config["ocr"]) if config["model"]["ocr"] else None
+    with Image.open(args.image) as source:
+        image = source.convert("RGB")
+    transform = Letterbox(*image.size, config["model"]["resolution"])
+    measurements = []
+    for step in range(args.warmup + args.repeat):
+        start = time.perf_counter()
+        regions = ocr(image) if ocr else []
+        ocr_end = time.perf_counter()
+        sample = {"pixels": transform.image(image), "transform": transform,
+                  "instruction": args.instruction, "ocr": regions}
+        x, y = decode(model([sample]), [sample])[0]
+        synchronize(device)
+        if step >= args.warmup:
+            measurements.append(((time.perf_counter() - start) * 1000, (ocr_end - start) * 1000))
+    print(json.dumps({"point": [x, y], "device": str(device), "host": platform.platform(),
+                      "precision": str(next(model.parameters()).dtype), "batch_size": 1,
+                      "resolution": transform.size, "warmup": args.warmup, "runs": len(measurements),
+                      "mean_ms": sum(total for total, _ in measurements) / len(measurements),
+                      "ocr_mean_ms": sum(ms for _, ms in measurements) / len(measurements),
+                      "grounder_parameters": sum(p.numel() for p in model.parameters()),
+                      "checkpoint_bytes": Path(args.checkpoint).stat().st_size,
+                      "process_rss_bytes": psutil.Process().memory_info().rss,
+                      "cuda_torch_peak_allocated_bytes": (
+                          torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
+                      )}))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default=ROOT / "configs/baseline.toml")
+    parser.add_argument("--device", default="auto")
+    sub = parser.add_subparsers(dest="command", required=True)
+    cache = sub.add_parser("cache-ocr")
+    cache.add_argument("manifest")
+    cache.add_argument("output")
+    training = sub.add_parser("train")
+    training.add_argument("--train", required=True)
+    training.add_argument("--validation", required=True)
+    training.add_argument("--output", required=True)
+    training.add_argument("--random-init", action="store_true")
+    evaluation = sub.add_parser("evaluate")
+    evaluation.add_argument("checkpoint")
+    evaluation.add_argument("manifest")
+    prediction = sub.add_parser("predict")
+    prediction.add_argument("checkpoint")
+    prediction.add_argument("image")
+    prediction.add_argument("instruction")
+    prediction.add_argument("--repeat", type=int, default=1)
+    prediction.add_argument("--warmup", type=int, default=0)
+    args = parser.parse_args()
+    config = configuration(args.config)
+    if args.command == "cache-ocr":
+        cache_manifest(read_manifest(args.manifest), args.output, config["ocr"])
+        return
+    device_name = args.device
+    if device_name == "auto":
+        device_name = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    device = torch.device(device_name)
+    if args.command == "train":
+        train(args, config, device)
+        return
+    if args.command == "predict" and (args.repeat < 1 or args.warmup < 0):
+        parser.error("--repeat must be positive and --warmup must be nonnegative")
+    model = load_model(args, config, device)
+    if args.command == "evaluate":
+        print(json.dumps(evaluate(model, loader(args.manifest, config)), indent=2))
+    else:
+        predict(args, config, model, device)
+
+
+if __name__ == "__main__":
+    main()
