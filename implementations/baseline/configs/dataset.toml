@@ -1,0 +1,13 @@
+[source]
+repo = "allenai/MolmoPoint-GUISyn"
+revision = "24bb3e990bb1e48796d80ade9dbc858dda695e75"
+
+[processing]
+seed = 42
+validation_fraction = 0.10
+test_fraction = 0.10
+group_context = true
+max_elements_per_image = 0
+max_intents_per_element = 0
+max_train_per_platform = 0
+audit_per_stratum = 5

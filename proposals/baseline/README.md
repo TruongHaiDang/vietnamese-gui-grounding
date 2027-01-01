@@ -36,34 +36,55 @@ tar -xf weights/recognizer.tar -C weights
 
 Training with pretrained encoders reads the local weights. Prediction reads the trained checkpoint, text encoder config and tokenizer, and the local OCR model directories.
 
-## Prepare data
+## Prepare MolmoPoint-GUISyn
 
-Each JSONL row holds one instruction. Use original-image pixel coordinates with `bbox = [x1, y1, x2, y2]`. The optional `point` defaults to the box center. Image paths are relative to the manifest. Optional `platform` and `categories` labels drive breakdowns.
+The pipeline follows [dataset.md](dataset.md). The [processing configuration](../../implementations/baseline/configs/dataset.toml) pins the upstream revision. The upstream split counts are 16,232/256 desktop, 10,130/256 mobile, and 9,830/256 web screenshots for train/validation. The default preparation preserves official validation and reserves roughly 10% of eligible upstream training groups for test. Actual split sizes depend on group sizes, duplicate removal, and translation acceptance. [Dataset viewer](https://huggingface.co/datasets/allenai/MolmoPoint-GUISyn)
 
-```json
-{"image":"images/login.png","instruction":"Nhấn vào nút đăng nhập","bbox":[220,310,380,354],"platform":"web","categories":["semantic"]}
-```
-
-For [MolmoPoint-GUISyn](https://huggingface.co/datasets/allenai/MolmoPoint-GUISyn), copy the original and translated shards into `data/original/` and `data/translated/`. Both trees should use `platform/split/shard.parquet` with matching shard names. The converter checks IDs in both shards before using translated intents and preserves target coordinates. Repeat for each available split. For datasets without a held-out split, group by screenshot and, where available, by application before creating the manifests.
+Download the pinned source or copy existing Parquet shards into `data/original/`. The downloader saves the revision alongside the shards. For manually copied files, verify that they match the configured revision. Both upstream `platform/train-00000-of-00000.parquet` and nested `platform/split/shard.parquet` layouts are supported.
 
 ```sh
-.venv/bin/python -m baseline_grounding.prepare_molmopoint data/original data/translated data/train --split train
-.venv/bin/python -m baseline_grounding.prepare_molmopoint data/original data/translated data/validation --split validation
-.venv/bin/python -m baseline_grounding cache-ocr data/train/manifest.jsonl data/train/ocr.jsonl
-.venv/bin/python -m baseline_grounding cache-ocr data/validation/manifest.jsonl data/validation/ocr.jsonl
+.venv/bin/python -m baseline_grounding.prepare_molmopoint download data/original
 ```
 
-The OCR cache appends `ocr` entries with `text`, `bbox`, and `confidence`. An image with no accepted detections gets an empty list. Regenerate cached manifests when changing OCR weights or the confidence threshold.
+For an existing set of Vietnamese Parquet shards, keep each translated shard at the same relative path as the corresponding original shard. Replace the version values below with those used for the translations. The converter checks IDs, element counts, coordinates, and intent counts.
+
+```sh
+.venv/bin/python -m baseline_grounding.prepare_molmopoint prepare data/original data/molmopoint-guisyn --translated data/translated --translator-version MODEL_VERSION --prompt-version PROMPT_VERSION
+```
+
+For untranslated shards, omit `--translated` to produce `cache/translation_requests.jsonl`. Translate those requests with the provider of your choice, then write `cache/translations.jsonl` using the request's `translation_key` and the fields shown below.
+
+```json
+{"translation_key":"KEY_FROM_REQUEST","instruction_vi":"Nhấn vào nút Save","translator_version":"MODEL_VERSION","prompt_version":"PROMPT_VERSION","status":"unreviewed","instruction_types":["text_reference"]}
+```
+
+Use `--translations` to read that cache and apply manual review corrections. An `approved` entry can override heuristic checks for changed literals, numbers, or directions. Empty translations and entries marked `rejected` are excluded. Inspect `reports/translation_audit.jsonl` for a stratified review sample and `reports/rejected.jsonl` for flagged records. Identical normalized instructions for distinct targets are excluded as ambiguous. The perceptual-hash report flags identical 64-bit difference hashes on images with different decoded pixels for manual review.
+
+```sh
+.venv/bin/python -m baseline_grounding.prepare_molmopoint prepare data/original data/molmopoint-guisyn --translations data/molmopoint-guisyn/cache/translations.jsonl
+.venv/bin/python -m baseline_grounding.prepare_molmopoint validate data/molmopoint-guisyn
+.venv/bin/python -m baseline_grounding.prepare_molmopoint visualize data/molmopoint-guisyn/manifests/val.jsonl runs/dataset-review
+```
+
+Add `--translations` to the paired-Parquet command to override imported entries after review. Keep the manually reviewed cache separate from generated `paired_translations.jsonl`. Re-running preparation reuses staged shards and rewrites the manifests and reports. Use `processing_config.json` and `statistics.json` to record the seed, source counts, retained counts, and filtering results. To cap training density, set `max_elements_per_image`, `max_intents_per_element`, or `max_train_per_platform` in the dataset config. The default value of zero means uncapped.
+
+Create OCR-enriched manifests for each split. The cache key includes the image hash, the detector and recognizer files, runtime versions, and the confidence threshold. OCR failures are retained with an empty region list and recorded in the coverage report.
+
+```sh
+.venv/bin/python -m baseline_grounding cache-ocr data/molmopoint-guisyn/manifests/train.jsonl data/molmopoint-guisyn/manifests/train.ocr.jsonl --cache-dir data/molmopoint-guisyn/cache/ocr
+.venv/bin/python -m baseline_grounding cache-ocr data/molmopoint-guisyn/manifests/val.jsonl data/molmopoint-guisyn/manifests/val.ocr.jsonl --cache-dir data/molmopoint-guisyn/cache/ocr
+.venv/bin/python -m baseline_grounding cache-ocr data/molmopoint-guisyn/manifests/test.jsonl data/molmopoint-guisyn/manifests/test.ocr.jsonl --cache-dir data/molmopoint-guisyn/cache/ocr
+```
 
 ## Train, evaluate, and predict
 
 ```sh
-.venv/bin/python -m baseline_grounding train --train data/train/ocr.jsonl --validation data/validation/ocr.jsonl --output runs/baseline/best.pt
-.venv/bin/python -m baseline_grounding evaluate runs/baseline/best.pt data/test/ocr.jsonl
+.venv/bin/python -m baseline_grounding train --train data/molmopoint-guisyn/manifests/train.ocr.jsonl --validation data/molmopoint-guisyn/manifests/val.ocr.jsonl --output runs/baseline/best.pt
+.venv/bin/python -m baseline_grounding evaluate runs/baseline/best.pt data/molmopoint-guisyn/manifests/test.ocr.jsonl
 .venv/bin/python -m baseline_grounding predict runs/baseline/best.pt data/example.png 'Nhấn vào nút đăng nhập' --warmup 3 --repeat 10
 ```
 
-Training selects the checkpoint with the highest validation point accuracy. Device selection defaults to CUDA, MPS, or CPU in that order. Pass `--device cpu` before the subcommand to force CPU. OCR runs on CPU. Evaluation groups point accuracy by instruction category, platform, and original box area using thresholds of 32² and 96² pixels. Prediction reports the point, uncached OCR and end-to-end timings per batch of one, process RSS, grounding-model parameter count, checkpoint bytes, and PyTorch peak allocated CUDA memory on CUDA.
+Training selects the checkpoint with the highest validation point accuracy. The Gaussian target uses the configured radius and sigma in stride-8 grid cells (defaults 6 and 2). Evaluation reports instruction-weighted accuracy and the average of per-screenshot accuracies. Device selection defaults to CUDA, MPS, or CPU in that order. Pass `--device cpu` before the subcommand to force CPU. OCR runs on CPU. Evaluation groups point accuracy by instruction category, platform, and original box area using thresholds of 32² and 96² pixels. Prediction reports the point, uncached OCR and end-to-end timings per batch of one, process RSS, grounding-model parameter count, checkpoint bytes, and PyTorch peak allocated CUDA memory on CUDA.
 
 For ablations, copy the config inside `configs/`, toggle `spatial`, `ocr`, or `context`, and pass `--config` before the subcommand. Use the same dataset splits, seed, training settings, and evaluation protocol. A configuration with OCR disabled can read a manifest without OCR annotations. Use a separate output path per run.
 

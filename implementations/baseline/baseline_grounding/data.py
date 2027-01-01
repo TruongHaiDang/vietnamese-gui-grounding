@@ -87,18 +87,30 @@ class GroundingDataset(torch.utils.data.Dataset):
         with Image.open(row["image"]) as source:
             image = source.convert("RGB")
         transform = Letterbox(*image.size, self.size)
-        box = row["bbox"]
+        box = row.get("bbox_xyxy", row.get("bbox"))
+        if any(row.get(key, value) != value for key, value in
+               (("image_width", image.width), ("image_height", image.height))):
+            raise ValueError(f"Image dimensions differ from manifest for {row['image']}")
         x1, y1, x2, y2 = box
         if not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height):
             raise ValueError(f"Invalid bbox for {row['image']}: {box}")
-        point = row.get("point", ((x1 + x2) / 2, (y1 + y2) / 2))
+        point = row.get("point_xy", row.get("point", ((x1 + x2) / 2, (y1 + y2) / 2)))
         if not (x1 <= point[0] <= x2 and y1 <= point[1] <= y2
                 and point[0] < image.width and point[1] < image.height):
             raise ValueError(f"Invalid target point for {row['image']}: {point}")
+        target = torch.tensor(transform.encode(point), dtype=torch.float64) / 8
+        u, v = target.long().tolist()
+        if not (0 <= u < self.size // 8 and 0 <= v < self.size // 8 and transform.mask()[v, u]):
+            raise ValueError(f"Target falls outside feature mask for {row['image']}: {point}")
+        instruction = row.get("instruction_vi", row.get("instruction"))
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError(f"Missing Vietnamese instruction for {row['image']}")
         return {
-            **row, "pixels": transform.image(image), "transform": transform,
+            **row, "bbox": box, "point": point, "instruction": instruction,
+            "categories": row.get("instruction_types", row.get("categories")),
+            "pixels": transform.image(image), "transform": transform,
             "ocr": row["ocr"] if self.use_ocr else [],
-            "target": torch.tensor(transform.encode(point)) / 8,
+            "target": target,
         }
 
 

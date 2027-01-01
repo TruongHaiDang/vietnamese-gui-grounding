@@ -45,11 +45,15 @@ def loader(path, config, shuffle=False):
 def evaluate(model, batches):
     model.eval()
     groups = defaultdict(list)
+    screenshots = defaultdict(lambda: [0, 0])
     for samples in batches:
         for sample, (x, y) in zip(samples, decode(model(samples), samples)):
             x1, y1, x2, y2 = sample["bbox"]
             hit = x1 <= x <= x2 and y1 <= y <= y2
             groups["overall"].append(hit)
+            image = sample.get("image_hash", sample["image"])
+            screenshots[image][0] += hit
+            screenshots[image][1] += 1
             categories = sample.get("categories") or ["unknown"]
             for category in set(categories):
                 groups[f"category/{category}"].append(hit)
@@ -57,14 +61,23 @@ def evaluate(model, batches):
             area = (x2 - x1) * (y2 - y1)
             size = "small" if area < 32**2 else "medium" if area < 96**2 else "large"
             groups[f"size/{size}"].append(hit)
-    return {group: {"point_accuracy": sum(values) / len(values), "count": len(values)}
-            for group, values in groups.items()}
+    report = {group: {"point_accuracy": sum(values) / len(values), "count": len(values)}
+              for group, values in groups.items()}
+    report["overall"]["screenshot_macro_accuracy"] = (
+        sum(hits / total for hits, total in screenshots.values()) / len(screenshots)
+    )
+    report["overall"]["screenshot_count"] = len(screenshots)
+    return report
 
 
 def train(args, config, device):
     train_config = config["training"]
     random.seed(train_config["seed"])
     torch.manual_seed(train_config["seed"])
+    radius = train_config.get("gaussian_radius", 6)
+    sigma = train_config.get("gaussian_sigma", 2.0)
+    if radius < 0 or sigma <= 0:
+        raise ValueError("Gaussian radius must be nonnegative and sigma must be positive")
     batches = loader(args.train, config, shuffle=True)
     validation = loader(args.validation, config)
     model = Grounder(config["model"], pretrained=not args.random_init).to(device)
@@ -88,7 +101,7 @@ def train(args, config, device):
         total = 0.
         for samples in batches:
             optimizer.zero_grad(set_to_none=True)
-            objective = loss(model(samples), samples)
+            objective = loss(model(samples), samples, radius, sigma)
             objective.backward()
             optimizer.step()
             total += objective.detach().item() * len(samples)
@@ -160,6 +173,7 @@ def main():
     cache = sub.add_parser("cache-ocr")
     cache.add_argument("manifest")
     cache.add_argument("output")
+    cache.add_argument("--cache-dir", type=Path)
     training = sub.add_parser("train")
     training.add_argument("--train", required=True)
     training.add_argument("--validation", required=True)
@@ -177,7 +191,7 @@ def main():
     args = parser.parse_args()
     config = configuration(args.config)
     if args.command == "cache-ocr":
-        cache_manifest(read_manifest(args.manifest), args.output, config["ocr"])
+        cache_manifest(read_manifest(args.manifest), args.output, config["ocr"], args.cache_dir)
         return
     device_name = args.device
     if device_name == "auto":

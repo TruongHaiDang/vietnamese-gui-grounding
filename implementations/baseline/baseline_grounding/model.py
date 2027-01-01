@@ -132,20 +132,24 @@ class Grounder(nn.Module):
         return self.heatmap(x).squeeze(1), self.offset(x).sigmoid(), valid
 
 
-def loss(outputs, samples):
+def loss(outputs, samples, gaussian_radius=6, gaussian_sigma=2.):
     heatmap, offset, valid = outputs
-    targets = torch.stack([sample["target"] for sample in samples]).to(heatmap.device)
+    targets = torch.stack([sample["target"] for sample in samples])
     cells = targets.long()
+    fractions = (targets - cells).to(device=offset.device, dtype=offset.dtype)
+    cells = cells.to(heatmap.device)
     x, y = cells.unbind(1)
     index = torch.arange(len(samples), device=heatmap.device)
     grid = torch.arange(heatmap.shape[-1], device=heatmap.device)
     dx, dy = grid[None] - x[:, None], grid[None] - y[:, None]
-    gaussian = torch.exp(-(dy[:, :, None].square() + dx[:, None, :].square()) / 8)
+    distance = dy[:, :, None].square() + dx[:, None, :].square()
+    gaussian = torch.exp(-distance / (2 * gaussian_sigma ** 2))
+    gaussian = gaussian.masked_fill(distance > gaussian_radius ** 2, 0)
     probability = heatmap.sigmoid()
     positive = F.softplus(-heatmap) * (1 - probability).square()
     negative = F.softplus(heatmap) * probability.square() * (1 - gaussian).pow(4)
     focal = torch.where(gaussian == 1, positive, negative).masked_fill(~valid, 0)
-    return focal.sum() / len(samples) + F.l1_loss(offset[index, :, y, x], targets - cells)
+    return focal.sum() / len(samples) + F.l1_loss(offset[index, :, y, x], fractions)
 
 
 def decode(outputs, samples):
