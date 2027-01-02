@@ -1,5 +1,6 @@
 import argparse
 from collections import defaultdict
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import platform
@@ -10,7 +11,7 @@ import tomllib
 import psutil
 from PIL import Image
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from .data import GroundingDataset, Letterbox, collate, read_manifest
 from .model import Grounder, decode, loss
@@ -34,11 +35,16 @@ def configuration(path):
     return config
 
 
-def loader(path, config, shuffle=False):
+def loader(path, config, shuffle=False, limit=0):
     model = config["model"]
     dataset = GroundingDataset(path, model["resolution"], model["ocr"])
-    return DataLoader(dataset, batch_size=config["training"]["batch_size"],
-                      shuffle=shuffle, collate_fn=collate)
+    training = config["training"]
+    if 0 < limit < len(dataset):
+        indices = random.Random(training["seed"]).sample(range(len(dataset)), limit)
+        dataset = Subset(dataset, sorted(indices))
+    workers = training.get("workers", 0)
+    return DataLoader(dataset, batch_size=training["batch_size"], shuffle=shuffle,
+                      collate_fn=collate, num_workers=workers, persistent_workers=workers > 0)
 
 
 @torch.inference_mode()
@@ -71,15 +77,26 @@ def evaluate(model, batches):
 
 
 def train(args, config, device):
+    started = time.monotonic()
     train_config = config["training"]
+    minutes = train_config.get("training_minutes", 0)
+    deadline = started + minutes * 60 if minutes else float("inf")
+    amp = train_config.get("fp16", False)
+    if amp and device.type != "cuda":
+        raise ValueError("FP16 training requires CUDA")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
     random.seed(train_config["seed"])
     torch.manual_seed(train_config["seed"])
     radius = train_config.get("gaussian_radius", 6)
     sigma = train_config.get("gaussian_sigma", 2.0)
     if radius < 0 or sigma <= 0:
         raise ValueError("Gaussian radius must be nonnegative and sigma must be positive")
-    batches = loader(args.train, config, shuffle=True)
-    validation = loader(args.validation, config)
+    batches = loader(args.train, config, shuffle=True, limit=train_config.get("train_limit", 0))
+    validation = loader(args.validation, config, limit=train_config.get("validation_limit", 0))
+    print(json.dumps({"train_examples": len(batches.dataset),
+                      "validation_examples": len(validation.dataset),
+                      "steps_per_epoch": len(batches), "device": str(device), "fp16": amp}),
+          flush=True)
     model = Grounder(config["model"], pretrained=not args.random_init).to(device)
     frozen = [module for name, module in (("vision", model.vision), ("text", model.text))
               if train_config[f"freeze_{name}"]]
@@ -99,15 +116,28 @@ def train(args, config, device):
         for module in frozen:
             module.eval()
         total = 0.
+        seen = 0
         for samples in batches:
+            if time.monotonic() >= deadline:
+                break
             optimizer.zero_grad(set_to_none=True)
-            objective = loss(model(samples), samples, radius, sigma)
-            objective.backward()
-            optimizer.step()
+            precision = torch.autocast("cuda", dtype=torch.float16) if amp else nullcontext()
+            with precision:
+                heatmap, offsets, valid = model(samples)
+            objective = loss((heatmap.float(), offsets.float(), valid), samples, radius, sigma)
+            scaler.scale(objective).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            seen += len(samples)
             total += objective.detach().item() * len(samples)
+        if not seen:
+            if best < 0:
+                raise RuntimeError("Time budget expired before the first training batch")
+            break
         report = evaluate(model, validation)
         accuracy = report["overall"]["point_accuracy"]
-        print(json.dumps({"epoch": epoch, "loss": total / len(batches.dataset),
+        print(json.dumps({"epoch": epoch, "loss": total / seen, "trained_examples": seen,
+                          "elapsed_seconds": round(time.monotonic() - started),
                           "validation": report}), flush=True)
         if accuracy > best:
             temp = output.with_suffix(output.suffix + ".tmp")
@@ -115,6 +145,8 @@ def train(args, config, device):
                         "epoch": epoch, "validation": report}, temp)
             temp.replace(output)
             best = accuracy
+        if time.monotonic() >= deadline:
+            break
 
 
 def load_model(args, config, device):

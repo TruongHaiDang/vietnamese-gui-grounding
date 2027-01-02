@@ -1,0 +1,28 @@
+[model]
+resolution = 384
+text_model = "weights/goibert-s"
+text_length = 64
+vision_weights = "weights/mobilenet_v3_large.pth"
+spatial = true
+ocr = false
+context = true
+
+[ocr]
+detector = "weights/PP-OCRv5_mobile_det_infer"
+recognizer = "weights/latin_PP-OCRv5_mobile_rec_infer"
+confidence = 0.5
+
+[training]
+epochs = 4
+batch_size = 8
+learning_rate = 0.0001
+seed = 42
+freeze_vision = true
+freeze_text = true
+gaussian_radius = 6
+gaussian_sigma = 2.0
+train_limit = 12000
+validation_limit = 768
+workers = 2
+fp16 = true
+training_minutes = 105
