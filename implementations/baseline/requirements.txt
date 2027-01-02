@@ -1,5 +1,5 @@
 torch==2.8.0
 torchvision==0.23.0
-transformers==4.55.4
+transformers==5.25.0
 Pillow>=11,<13
 psutil>=6,<8
